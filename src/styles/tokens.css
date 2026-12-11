@@ -1,0 +1,61 @@
+:root {
+  /* Architectural Dark Slate Surfaces */
+  --bg-canvas: #0b0e14;
+  --bg-surface: #111621;
+  --bg-panel: #161c2a;
+  --bg-elevated: #1c2436;
+  --bg-hover: #212b40;
+  --bg-inset: #0d121b;
+
+  /* Crisp Architectural Borders */
+  --border-subtle: rgba(148, 163, 184, 0.16);
+  --border-default: rgba(148, 163, 184, 0.25);
+  --border-strong: rgba(148, 163, 184, 0.42);
+
+  /* High-Contrast Typography */
+  --text-primary: #f1f5f9;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
+
+  /* Category Accents (aligned to reference & anti-slop palette) */
+  --cat-files: #38bdf8;
+  --cat-remote: #38bdf8;
+  --danger: #fb617a;
+  --danger-text: #fda4af;
+  --danger-bg: rgba(251, 97, 122, 0.14);
+  --cat-mail: #f59e42;
+  --cat-network: #60a5fa;
+  --cat-web: #a3e635;
+  --cat-dev: #a3e635;
+  --cat-database: #a5b4fc;
+  --cat-cache: #a5b4fc;
+  --cat-vpn: #34d399;
+
+  /* Security Semantics */
+  --sec-encrypted: #34d399;
+  --sec-encrypted-text: #6ee7b7;
+  --sec-encrypted-bg: rgba(52, 211, 153, 0.14);
+
+  --sec-starttls: #fbbf24;
+  --sec-starttls-text: #fde68a;
+  --sec-starttls-bg: rgba(251, 191, 36, 0.14);
+
+  --sec-internal: #a5b4fc;
+  --sec-internal-text: #c7d2fe;
+  --sec-internal-bg: rgba(165, 180, 252, 0.14);
+
+  --sec-plaintext: #fb617a;
+  --sec-plaintext-text: #fda4af;
+  --sec-plaintext-bg: rgba(251, 97, 122, 0.14);
+
+  /* Typography */
+  --font-sans: 'IBM Plex Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Radii & Focus */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-pill: 9999px;
+  --focus-ring: #38bdf8;
+}
