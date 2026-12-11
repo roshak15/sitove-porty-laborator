@@ -1,16 +1,40 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
+import { MISSIONS } from './data/missions'
 import { CATEGORY_LABELS, PORTS } from './data/ports'
+import { DETECTIVE_CASES } from './data/requestChain'
+import type { WorkspaceMode } from './types/lab'
 import type { PortCategory, SecurityLevel } from './types/port'
-import { loadSolvedPorts, resetSolvedPorts, saveSolvedPort } from './utils/storage'
+import {
+  loadCompletedMissions,
+  loadSolvedCases,
+  loadSolvedPorts,
+  resetAllLabProgress,
+  saveCompletedMission,
+  saveSolvedCase,
+  saveSolvedPort,
+} from './utils/storage'
 import { ComparisonModal } from './components/ComparisonModal'
 import { FilterBar, type TransportFilter } from './components/FilterBar'
 import { HeaderBar, type ScopeMode } from './components/HeaderBar'
+import { MissionSandbox } from './components/MissionSandbox'
 import { PortCard } from './components/PortCard'
 import { PortLabModal } from './components/PortLabModal'
+import { RequestChainLab } from './components/RequestChainLab'
+import { WorkspaceNav } from './components/WorkspaceNav'
 
 export function App() {
   const validIds = useMemo(() => new Set(PORTS.map((p) => p.id)), [])
+  const validMissionIds = useMemo(() => new Set(MISSIONS.map((m) => m.id)), [])
+  const validCaseIds = useMemo(() => new Set(DETECTIVE_CASES.map((c) => c.id)), [])
+
+  const [activeMode, setActiveMode] = useState<WorkspaceMode>('ports')
   const [solvedIds, setSolvedIds] = useState<string[]>(() => loadSolvedPorts(validIds))
+  const [completedMissionIds, setCompletedMissionIds] = useState<string[]>(() =>
+    loadCompletedMissions(validMissionIds),
+  )
+  const [solvedCaseIds, setSolvedCaseIds] = useState<string[]>(() =>
+    loadSolvedCases(validCaseIds),
+  )
 
   const [scope, setScope] = useState<ScopeMode>('core15')
   const [searchQuery, setSearchQuery] = useState('')
@@ -116,6 +140,20 @@ export function App() {
     [validIds],
   )
 
+  const handleCompleteMission = useCallback(
+    (missionId: string) => {
+      setCompletedMissionIds(saveCompletedMission(missionId, validMissionIds))
+    },
+    [validMissionIds],
+  )
+
+  const handleSolveCase = useCallback(
+    (caseId: string) => {
+      setSolvedCaseIds(saveSolvedCase(caseId, validCaseIds))
+    },
+    [validCaseIds],
+  )
+
   const handleClearFilters = useCallback(() => {
     setSearchQuery('')
     setSelectedCategory('all')
@@ -124,7 +162,10 @@ export function App() {
   }, [])
 
   const handleResetProgress = useCallback(() => {
-    setSolvedIds(resetSolvedPorts())
+    resetAllLabProgress()
+    setSolvedIds([])
+    setCompletedMissionIds([])
+    setSolvedCaseIds([])
     setConfirmReset(false)
   }, [])
 
@@ -136,9 +177,13 @@ export function App() {
     setSelectedPortId(nextUnsolvedPort.id)
   }, [nextUnsolvedPort, scope])
 
+  const hasAnyProgress =
+    solvedIds.length > 0 || completedMissionIds.length > 0 || solvedCaseIds.length > 0
+
   return (
     <div className="app-shell">
       <HeaderBar
+        activeMode={activeMode}
         scope={scope}
         coreCount={coreCount}
         totalCount={totalCount}
@@ -147,42 +192,76 @@ export function App() {
         onOpenComparison={() => setComparisonOpen(true)}
       />
 
-      <main className="app-main">
-        <FilterBar
-          searchQuery={searchQuery}
-          selectedCategory={effectiveCategory}
-          selectedTransport={selectedTransport}
-          selectedSecurity={selectedSecurity}
-          availableCategories={availableCategories}
-          matchingCount={filteredPorts.length}
-          onSearchChange={setSearchQuery}
-          onCategoryChange={setSelectedCategory}
-          onTransportChange={setSelectedTransport}
-          onSecurityChange={setSelectedSecurity}
-          onClearAll={handleClearFilters}
-        />
+      <WorkspaceNav
+        activeMode={activeMode}
+        solvedPortsCount={solvedIds.length}
+        totalPortsCount={totalCount}
+        completedMissionsCount={completedMissionIds.length}
+        totalMissionsCount={MISSIONS.length}
+        solvedCasesCount={solvedCaseIds.length}
+        totalCasesCount={DETECTIVE_CASES.length}
+        onChangeMode={setActiveMode}
+      />
 
-        {filteredPorts.length === 0 ? (
-          <section className="empty-state" aria-label="Žádné odpovídající porty">
-            <h2>Žádné dveře neodpovídají zadaným filtrům</h2>
-            <p>
-              Zkuste upravit hledaný výraz nebo vymazat filtry pro zobrazení všech dostupných portů.
-            </p>
-            <button type="button" className="btn-primary" onClick={handleClearFilters}>
-              Vymazat filtry
-            </button>
-          </section>
-        ) : (
-          <section className="doors-grid" aria-label="Přehled síťových portů jako dveří budovy">
-            {filteredPorts.map((port) => (
-              <PortCard
-                key={port.id}
-                port={port}
-                isSolved={solvedSet.has(port.id)}
-                onSelect={handleOpenPort}
-              />
-            ))}
-          </section>
+      <main className="app-main">
+        {activeMode === 'ports' && (
+          <>
+            <FilterBar
+              searchQuery={searchQuery}
+              selectedCategory={effectiveCategory}
+              selectedTransport={selectedTransport}
+              selectedSecurity={selectedSecurity}
+              availableCategories={availableCategories}
+              matchingCount={filteredPorts.length}
+              onSearchChange={setSearchQuery}
+              onCategoryChange={setSelectedCategory}
+              onTransportChange={setSelectedTransport}
+              onSecurityChange={setSelectedSecurity}
+              onClearAll={handleClearFilters}
+            />
+
+            {filteredPorts.length === 0 ? (
+              <section className="empty-state" aria-label="Žádné odpovídající porty">
+                <h2>Žádné dveře neodpovídají zadaným filtrům</h2>
+                <p>
+                  Zkuste upravit hledaný výraz nebo vymazat filtry pro zobrazení všech dostupných
+                  portů.
+                </p>
+                <button type="button" className="btn-primary" onClick={handleClearFilters}>
+                  Vymazat filtry
+                </button>
+              </section>
+            ) : (
+              <section className="doors-grid" aria-label="Přehled síťových portů jako dveří budovy">
+                {filteredPorts.map((port) => (
+                  <PortCard
+                    key={port.id}
+                    port={port}
+                    isSolved={solvedSet.has(port.id)}
+                    onSelect={handleOpenPort}
+                  />
+                ))}
+              </section>
+            )}
+          </>
+        )}
+
+        {activeMode === 'missions' && (
+          <MissionSandbox
+            ports={PORTS}
+            completedMissionIds={completedMissionIds}
+            onCompleteMission={handleCompleteMission}
+            onOpenPortLab={(portId) => handleOpenPort(portId)}
+          />
+        )}
+
+        {activeMode === 'chain' && (
+          <RequestChainLab
+            ports={PORTS}
+            solvedCaseIds={solvedCaseIds}
+            onSolveCase={handleSolveCase}
+            onOpenPortLab={(portId) => handleOpenPort(portId)}
+          />
         )}
       </main>
 
@@ -197,7 +276,7 @@ export function App() {
             <button
               type="button"
               className="btn-text-reset"
-              disabled={solvedIds.length === 0}
+              disabled={!hasAnyProgress}
               onClick={() => setConfirmReset(true)}
             >
               Vynulovat pokrok

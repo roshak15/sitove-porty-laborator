@@ -1,8 +1,10 @@
+import type { WorkspaceMode } from '../types/lab'
 import { CheckIcon, CompareIcon } from './Icons'
 
 export type ScopeMode = 'core15' | 'all'
 
 interface HeaderBarProps {
+  activeMode: WorkspaceMode
   scope: ScopeMode
   coreCount: number
   totalCount: number
@@ -12,6 +14,7 @@ interface HeaderBarProps {
 }
 
 export function HeaderBar({
+  activeMode,
   scope,
   coreCount,
   totalCount,
@@ -19,7 +22,8 @@ export function HeaderBar({
   onScopeChange,
   onOpenComparison,
 }: HeaderBarProps) {
-  const displayedTotal = scope === 'core15' ? coreCount : totalCount
+  const displayedTotal =
+    activeMode === 'ports' ? (scope === 'core15' ? coreCount : totalCount) : totalCount
 
   return (
     <header className="app-header">
@@ -34,24 +38,26 @@ export function HeaderBar({
       </div>
 
       <div className="app-header-actions">
-        <div className="scope-toggle" role="group" aria-label="Rozsah zobrazených portů">
-          <button
-            type="button"
-            className={`scope-btn${scope === 'core15' ? ' is-active' : ''}`}
-            aria-pressed={scope === 'core15'}
-            onClick={() => onScopeChange('core15')}
-          >
-            Základních {coreCount}
-          </button>
-          <button
-            type="button"
-            className={`scope-btn${scope === 'all' ? ' is-active' : ''}`}
-            aria-pressed={scope === 'all'}
-            onClick={() => onScopeChange('all')}
-          >
-            Všech {totalCount}
-          </button>
-        </div>
+        {activeMode === 'ports' && (
+          <div className="scope-toggle" role="group" aria-label="Rozsah zobrazených portů">
+            <button
+              type="button"
+              className={`scope-btn${scope === 'core15' ? ' is-active' : ''}`}
+              aria-pressed={scope === 'core15'}
+              onClick={() => onScopeChange('core15')}
+            >
+              Základních {coreCount}
+            </button>
+            <button
+              type="button"
+              className={`scope-btn${scope === 'all' ? ' is-active' : ''}`}
+              aria-pressed={scope === 'all'}
+              onClick={() => onScopeChange('all')}
+            >
+              Všech {totalCount}
+            </button>
+          </div>
+        )}
 
         <div
           className="progress-badge tabular-nums"
