@@ -35,7 +35,7 @@ export function HandshakeStepper({ port }: HandshakeStepperProps) {
         }
         return prev + 1
       })
-    }, 1400)
+    }, 2600)
 
     return () => {
       window.clearInterval(timer)

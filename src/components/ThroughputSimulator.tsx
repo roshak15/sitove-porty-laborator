@@ -4,19 +4,25 @@ import type { FirewallState, PortDefinition, SimulationParams } from '../types/p
 import { DoorIllustration } from './DoorIllustration'
 import { BurstIcon, PauseIcon, PlayIcon, ResetIcon } from './Icons'
 import { resolvePortAccentHex } from './accent'
+import { getPortDiagramProfile } from './protocolDiagram'
 
 interface ThroughputSimulatorProps {
   port: PortDefinition
 }
 
+type SimSpeed = 0.5 | 1 | 2
+
 interface PacketParticle {
   id: number
   progress: number // 0 -> 1 across pipeline
   direction: 1 | -1
-  kind: 'data' | 'ack' | 'rst' | 'retx'
+  kind: 'data' | 'reply' | 'ack' | 'rst' | 'retx'
+  lane: 0 | 1
+  label: string
   willDrop: boolean
   droppedAt: number | null
   dropFade: number
+  wide?: boolean
 }
 
 const DEFAULT_PARAMS: SimulationParams = {
@@ -33,25 +39,50 @@ const FIREWALL_OPTIONS: Array<{ value: FirewallState; label: string }> = [
   { value: 'filtered', label: 'Filtrovaný (DROP)' },
 ]
 
+const SPEED_OPTIONS: Array<{ value: SimSpeed; label: string; ariaLabel: string }> = [
+  { value: 0.5, label: '0.5×', ariaLabel: 'Pomalá rychlost 0.5×' },
+  { value: 1, label: '1×', ariaLabel: 'Výuková rychlost 1×' },
+  { value: 2, label: '2×', ariaLabel: 'Rychlá rychlost 2×' },
+]
+
+function quadraticPoint(
+  t: number,
+  x0: number,
+  y0: number,
+  cx: number,
+  cy: number,
+  x1: number,
+  y1: number,
+): { x: number; y: number } {
+  const mt = 1 - t
+  return {
+    x: mt * mt * x0 + 2 * mt * t * cx + t * t * x1,
+    y: mt * mt * y0 + 2 * mt * t * cy + t * t * y1,
+  }
+}
+
 export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
   const [params, setParams] = useState<SimulationParams>(DEFAULT_PARAMS)
+  const [simSpeed, setSimSpeed] = useState<SimSpeed>(1)
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return false
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches
   })
   const [isPaused, setIsPaused] = useState<boolean>(() => reducedMotion)
 
+  const profile = useMemo(() => getPortDiagramProfile(port), [port])
   const metrics = useMemo(() => simulatePortTraffic(port, params), [port, params])
 
-  // Throughput history sparkline across parameter changes
-  const [history, setHistory] = useState<number[]>(() => [
-    simulatePortTraffic(port, DEFAULT_PARAMS).effectiveMbps,
-  ])
+  // Throughput history sparkline across parameter changes + calm live sampling
+  const [history, setHistory] = useState<number[]>(() => {
+    const initial = simulatePortTraffic(port, DEFAULT_PARAMS).effectiveMbps
+    return Array(6).fill(initial)
+  })
 
   useEffect(() => {
     const initial = simulatePortTraffic(port, DEFAULT_PARAMS).effectiveMbps
     setParams(DEFAULT_PARAMS)
-    setHistory([initial])
+    setHistory(Array(6).fill(initial))
   }, [port])
 
   const updateParam = useCallback(
@@ -83,6 +114,20 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
     return () => mq.removeEventListener('change', onChange)
   }, [])
 
+  // Live gentle sparkline heartbeat when active
+  useEffect(() => {
+    if (isPaused) return
+    const timer = window.setInterval(() => {
+      const base = metricsRef.current.effectiveMbps
+      const sampled =
+        paramsRef.current.firewall === 'open' && base > 0
+          ? Number((base * (1 + (Math.random() - 0.5) * 0.03)).toFixed(2))
+          : 0
+      setHistory((hist) => [...hist.slice(-23), sampled])
+    }, 1400)
+    return () => window.clearInterval(timer)
+  }, [isPaused])
+
   const accentHex = resolvePortAccentHex(port)
 
   // Canvas animation state kept in refs for smooth 60fps loop without React re-renders
@@ -90,47 +135,101 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null)
   const particlesRef = useRef<PacketParticle[]>([])
   const nextPacketIdRef = useRef(1)
+  const outboundCycleRef = useRef(0)
+  const returnCycleRef = useRef(0)
+  const laneToggleRef = useRef<0 | 1>(0)
   const paramsRef = useRef(params)
   const metricsRef = useRef(metrics)
   const pausedRef = useRef(isPaused)
+  const speedRef = useRef(simSpeed)
   const accentRef = useRef(accentHex)
   const portRef = useRef(port)
+  const profileRef = useRef(profile)
   const shieldPulseRef = useRef(0)
 
   paramsRef.current = params
   metricsRef.current = metrics
   pausedRef.current = isPaused
+  speedRef.current = simSpeed
   accentRef.current = accentHex
   portRef.current = port
+  profileRef.current = profile
 
-  const spawnPacket = useCallback((kind: PacketParticle['kind'] = 'data', startProgress = 0.11) => {
-    const p = paramsRef.current
-    const willDrop = kind === 'data' && p.firewall === 'open' && Math.random() < p.packetLossPct / 100
-    particlesRef.current.push({
-      id: nextPacketIdRef.current++,
-      progress: startProgress,
-      direction: kind === 'ack' || kind === 'rst' ? -1 : 1,
-      kind,
-      willDrop,
-      droppedAt: null,
-      dropFade: 1,
-    })
-    if (particlesRef.current.length > 36) {
-      particlesRef.current = particlesRef.current.slice(-36)
-    }
-  }, [])
+  const spawnPacket = useCallback(
+    (
+      kind: PacketParticle['kind'] = 'data',
+      startProgress = 0.14,
+      forcedLane?: 0 | 1,
+    ) => {
+      const p = paramsRef.current
+      const prof = profileRef.current
+      const lane: 0 | 1 =
+        forcedLane !== undefined
+          ? forcedLane
+          : prof.topology === 'dual-channel' && prof.secondaryChannel && kind === 'data' && p.firewall === 'open'
+            ? (laneToggleRef.current = laneToggleRef.current === 0 ? 1 : 0)
+            : 0
+
+      let label = 'DATA'
+      let wide = false
+
+      if (kind === 'ack') {
+        label = 'ACK'
+      } else if (kind === 'rst') {
+        label = 'RST'
+      } else if (kind === 'retx') {
+        label = 'RETX'
+      } else if (kind === 'reply') {
+        const pool =
+          lane === 1 && prof.secondaryChannel ? prof.secondaryChannel.returnTags : prof.returnTags
+        const idx = returnCycleRef.current++ % Math.max(1, pool.length)
+        label = pool[idx] ?? 'OK'
+        wide = Boolean(prof.wideReturnFrames)
+      } else {
+        const pool =
+          lane === 1 && prof.secondaryChannel ? prof.secondaryChannel.outboundTags : prof.outboundTags
+        const idx = outboundCycleRef.current++ % Math.max(1, pool.length)
+        label = pool[idx] ?? 'DATA'
+      }
+
+      const willDrop = kind === 'data' && p.firewall === 'open' && Math.random() < p.packetLossPct / 100
+      particlesRef.current.push({
+        id: nextPacketIdRef.current++,
+        progress: startProgress,
+        direction: kind === 'ack' || kind === 'reply' || kind === 'rst' ? -1 : 1,
+        kind,
+        lane,
+        label,
+        willDrop,
+        droppedAt: null,
+        dropFade: 1,
+        wide,
+      })
+      if (particlesRef.current.length > 28) {
+        particlesRef.current = particlesRef.current.slice(-28)
+      }
+    },
+    [],
+  )
 
   const handleSendBurst = useCallback(() => {
-    for (let i = 0; i < 4; i++) {
-      spawnPacket('data', 0.11 - i * 0.03)
+    for (let i = 0; i < 3; i++) {
+      spawnPacket('data', 0.15 - i * 0.06)
     }
   }, [spawnPacket])
 
   useEffect(() => {
     particlesRef.current = []
-    spawnPacket('data', 0.18)
-    spawnPacket('data', 0.42)
-  }, [port.id, spawnPacket])
+    outboundCycleRef.current = 0
+    returnCycleRef.current = 0
+    laneToggleRef.current = 0
+    spawnPacket('data', 0.24, 0)
+    if (profile.topology === 'dual-channel') {
+      spawnPacket('data', 0.44, 1)
+    } else {
+      spawnPacket('reply', 0.62, 0)
+    }
+  }, [port.id, profile.topology, spawnPacket])
 
   useEffect(() => {
     const canvas = canvasRef.current
@@ -138,7 +237,7 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
     if (!canvas || !container) return
 
     let width = Math.max(280, container.clientWidth)
-    const height = 148
+    const height = 204
 
     const applySize = () => {
       width = Math.max(280, container.clientWidth)
@@ -156,6 +255,7 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
     let rafId = 0
     let lastTime = performance.now()
     let spawnAccumulator = 0
+    let replyCycle = 0
 
     const drawFrame = (now: number) => {
       const dt = Math.min((now - lastTime) / 1000, 0.05)
@@ -170,38 +270,47 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
 
       const curParams = paramsRef.current
       const curPort = portRef.current
+      const curProfile = profileRef.current
       const curAccent = accentRef.current
       const paused = pausedRef.current
+      const curSpeed = speedRef.current
 
-      // Node X positions with safe horizontal padding for labels like "Server :51820"
-      const padLeft = width < 420 ? 38 : 46
-      const padRight = width < 420 ? 48 : 54
+      const isNarrow = width < 400
+      const padLeft = isNarrow ? 42 : 54
+      const padRight = isNarrow ? 50 : 62
       const xClient = padLeft
       const xServer = Math.max(padLeft + 150, width - padRight)
       const span = xServer - xClient
       const xNetwork = xClient + span * 0.34
       const xFirewall = xClient + span * 0.67
-      const wireY = 54
+
+      const isDual = curProfile.topology === 'dual-channel'
+      const wireY = isDual ? 68 : 92
+      const dataRailY = 118
 
       const clientNorm = xClient / width
+      const networkNorm = xNetwork / width
       const firewallNorm = xFirewall / width
       const serverNorm = xServer / width
 
-      // Update particles when not paused
+      // Update particles when not paused — intentionally calm student reading speed
+      const edgePadNorm = Math.max(0.045, 22 / width)
       if (!paused) {
-        const spawnInterval = Math.max(0.22, 1.05 - (curParams.bandwidthMbps / 1000) * 0.72)
+        const spawnInterval =
+          Math.max(0.95, 2.75 - (curParams.bandwidthMbps / 1000) * 1.35) / curSpeed
         spawnAccumulator += dt
         if (spawnAccumulator >= spawnInterval) {
           spawnAccumulator = 0
-          spawnPacket('data', clientNorm)
+          spawnPacket('data', clientNorm + edgePadNorm)
         }
 
-        const speed = Math.max(0.18, 0.78 - (curParams.latencyMs / 300) * 0.52)
+        const speed =
+          Math.max(0.075, 0.27 - (curParams.latencyMs / 300) * 0.15) * curSpeed
         const nextParticles: PacketParticle[] = []
 
         for (const pkt of particlesRef.current) {
           if (pkt.droppedAt !== null) {
-            pkt.dropFade -= dt * 1.9
+            pkt.dropFade -= dt * 0.52 * curSpeed
             if (pkt.dropFade > 0) nextParticles.push(pkt)
             continue
           }
@@ -212,7 +321,7 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
             if (pkt.willDrop && pkt.progress >= (clientNorm + firewallNorm) * 0.52) {
               pkt.droppedAt = pkt.progress
               if (curPort.transport !== 'UDP') {
-                spawnPacket('retx', clientNorm)
+                spawnPacket('retx', clientNorm + edgePadNorm, pkt.lane)
               }
               nextParticles.push(pkt)
               continue
@@ -225,22 +334,27 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
               continue
             }
 
-            if (curParams.firewall === 'closed' && pkt.progress >= serverNorm - 0.05) {
+            if (curParams.firewall === 'closed' && pkt.progress >= serverNorm - edgePadNorm) {
               pkt.direction = -1
               pkt.kind = 'rst'
-              pkt.progress = serverNorm - 0.05
+              pkt.label = curPort.transport === 'UDP' ? 'ICMP' : 'RST'
+              pkt.progress = serverNorm - edgePadNorm
               nextParticles.push(pkt)
               continue
             }
 
-            if (curParams.firewall === 'open' && pkt.progress >= serverNorm - 0.01) {
+            if (curParams.firewall === 'open' && pkt.progress >= serverNorm - edgePadNorm) {
               if (pkt.kind === 'data' || pkt.kind === 'retx') {
-                spawnPacket('ack', serverNorm - 0.02)
+                if (!curProfile.usesTcpAck || replyCycle++ % 2 === 0) {
+                  spawnPacket('reply', serverNorm - edgePadNorm, pkt.lane)
+                } else {
+                  spawnPacket('ack', serverNorm - edgePadNorm, pkt.lane)
+                }
               }
               continue
             }
           } else {
-            if (pkt.progress <= clientNorm + 0.01) {
+            if (pkt.progress <= clientNorm + edgePadNorm) {
               continue
             }
           }
@@ -249,124 +363,351 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
         }
 
         particlesRef.current = nextParticles
-        shieldPulseRef.current = Math.max(0, shieldPulseRef.current - dt * 2.2)
+        shieldPulseRef.current = Math.max(0, shieldPulseRef.current - dt * 0.85)
       }
 
-      // Draw wire background rail
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)'
-      ctx.lineWidth = 2.5
+      // 1. Top-left mode badge describing this protocol's distinct topology
+      ctx.save()
+      ctx.font = isNarrow
+        ? '700 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        : '700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+      const badgePadX = 8
+      const badgeText = curProfile.modeBadge
+      const badgeW = Math.min(width - 16, ctx.measureText(badgeText).width + badgePadX * 2)
+      ctx.fillStyle = 'rgba(22, 28, 42, 0.92)'
+      ctx.strokeStyle = `${curAccent}55`
+      ctx.lineWidth = 1
       ctx.beginPath()
-      ctx.moveTo(xClient, wireY)
-      ctx.lineTo(xServer, wireY)
+      ctx.roundRect(8, 8, badgeW, 20, 5)
+      ctx.fill()
       ctx.stroke()
 
-      // Active path highlight up to firewall or server
+      ctx.fillStyle = curAccent
+      ctx.textAlign = 'left'
+      ctx.textBaseline = 'middle'
+      ctx.fillText(badgeText, 8 + badgePadX, 18.5, width - 28)
+      ctx.restore()
+
       const activeEndX = curParams.firewall === 'filtered' ? xFirewall : xServer
-      ctx.strokeStyle =
-        curParams.firewall === 'closed'
-          ? 'rgba(251, 97, 122, 0.35)'
-          : curParams.firewall === 'filtered'
-            ? 'rgba(251, 191, 36, 0.35)'
-            : `${curAccent}55`
-      ctx.lineWidth = 2.5
-      ctx.beginPath()
-      ctx.moveTo(xClient, wireY)
-      ctx.lineTo(activeEndX, wireY)
-      ctx.stroke()
 
-      // Firewall barrier visual
-      if (curParams.firewall === 'filtered') {
-        ctx.save()
-        ctx.strokeStyle = `rgba(251, 191, 36, ${0.55 + shieldPulseRef.current * 0.45})`
-        ctx.lineWidth = 2
-        ctx.setLineDash([4, 3])
+      // 2. Topology-specific rails, capsules, zones, taps & Bezier arcs
+      if (curProfile.topology === 'dual-channel') {
+        // Upper Control Channel (:21)
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)'
+        ctx.lineWidth = 2.4
         ctx.beginPath()
-        ctx.moveTo(xFirewall + 16, wireY - 26)
-        ctx.lineTo(xFirewall + 16, wireY + 26)
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xServer, wireY)
         ctx.stroke()
-        ctx.restore()
-      }
 
-      // Draw particles (or clean static sample when paused initially)
-      const renderParticles =
-        particlesRef.current.length > 0
-          ? particlesRef.current
-          : [
-              {
-                id: 0,
-                progress: curParams.firewall === 'filtered' ? firewallNorm - 0.06 : (clientNorm + serverNorm) * 0.5,
-                direction: 1 as const,
-                kind: 'data' as const,
-                willDrop: false,
-                droppedAt: null,
-                dropFade: 1,
-              },
-            ]
-
-      for (const pkt of renderParticles) {
-        const px = Math.max(xClient, Math.min(xServer, pkt.progress * width))
-        const py =
-          pkt.droppedAt !== null
-            ? wireY + 18 + (1 - pkt.dropFade) * 20
-            : pkt.direction === -1
-              ? wireY + 20
-              : wireY - 20
-        const alpha = pkt.droppedAt !== null ? Math.max(0, pkt.dropFade) : 1
-
-        let color = curAccent
-        let tag =
-          curPort.security === 'encrypted'
-            ? curPort.transport === 'UDP'
-              ? 'ENC'
-              : 'TLS'
-            : 'DATA'
-        if (pkt.kind === 'ack') {
-          color = '#34d399'
-          tag = 'ACK'
-        } else if (pkt.kind === 'rst') {
-          color = '#fb617a'
-          tag = 'RST'
-        } else if (pkt.kind === 'retx') {
-          color = '#fbbf24'
-          tag = 'RETX'
-        } else if (pkt.droppedAt !== null) {
-          color = curParams.firewall === 'filtered' ? '#fbbf24' : '#fb617a'
-          tag = curParams.firewall === 'filtered' ? 'DROP' : 'LOSS'
-        }
-
-        ctx.save()
-        ctx.globalAlpha = alpha
-        ctx.fillStyle = '#0d121b'
-        ctx.strokeStyle = color
-        ctx.lineWidth = 1.6
-
-        const boxW = tag.length > 3 ? 34 : 28
-        const boxH = 16
+        ctx.strokeStyle =
+          curParams.firewall === 'closed'
+            ? 'rgba(251, 97, 122, 0.38)'
+            : curParams.firewall === 'filtered'
+              ? 'rgba(251, 191, 36, 0.38)'
+              : `${curAccent}66`
         ctx.beginPath()
-        ctx.roundRect(px - boxW / 2, py - boxH / 2, boxW, boxH, 4)
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(activeEndX, wireY)
+        ctx.stroke()
+
+        // Lower PASV Data Channel (:49152)
+        ctx.save()
+        ctx.strokeStyle =
+          curParams.firewall === 'open'
+            ? 'rgba(56, 189, 248, 0.45)'
+            : 'rgba(148, 163, 184, 0.22)'
+        ctx.lineWidth = 2
+        ctx.setLineDash([6, 4])
+        ctx.beginPath()
+        ctx.moveTo(xClient, dataRailY)
+        ctx.lineTo(activeEndX, dataRailY)
+        ctx.stroke()
+
+        // Vertical drop lines linking control and passive data channel at client, firewall, server
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.25)'
+        ctx.lineWidth = 1.2
+        ctx.setLineDash([2, 3])
+        for (const vx of [xClient, xFirewall, xServer]) {
+          ctx.beginPath()
+          ctx.moveTo(vx, wireY + 9)
+          ctx.lineTo(vx, dataRailY)
+          ctx.stroke()
+        }
+        ctx.restore()
+
+        ctx.fillStyle = '#94a3b8'
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        ctx.textAlign = 'left'
+        ctx.textBaseline = 'alphabetic'
+        ctx.fillText('Řídicí :21', xClient + 12, wireY - 8)
+        ctx.fillText('Datový :49152 (PASV)', xClient + 12, dataRailY + 14)
+      } else if (curProfile.topology === 'encrypted-tunnel') {
+        // Armored encrypted sheath
+        const sheathX = xClient + 10
+        const sheathW = Math.max(36, activeEndX - sheathX - 10)
+        ctx.save()
+        ctx.fillStyle = `${curAccent}14`
+        ctx.strokeStyle =
+          curParams.firewall === 'open' ? `${curAccent}66` : 'rgba(251, 191, 36, 0.4)'
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.roundRect(sheathX, wireY - 25, sheathW, 50, 12)
         ctx.fill()
         ctx.stroke()
 
-        ctx.fillStyle = color
-        ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        // Inner center line
+        ctx.strokeStyle = `${curAccent}44`
+        ctx.lineWidth = 1.5
+        ctx.setLineDash([4, 4])
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xServer, wireY)
+        ctx.stroke()
+        ctx.restore()
+
+        if (curProfile.tunnelLabel) {
+          ctx.save()
+          ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+          const lbl = `🔒 ${curProfile.tunnelLabel}`
+          const lw = ctx.measureText(lbl).width + 14
+          const lx = sheathX + sheathW * 0.5 - lw * 0.5
+          ctx.fillStyle = '#0d121b'
+          ctx.strokeStyle = `${curAccent}66`
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          ctx.roundRect(lx, wireY - 36, lw, 18, 4)
+          ctx.fill()
+          ctx.stroke()
+          ctx.fillStyle = curAccent
+          ctx.textAlign = 'center'
+          ctx.textBaseline = 'middle'
+          ctx.fillText(lbl, sheathX + sheathW * 0.5, wireY - 26.5)
+          ctx.restore()
+        }
+      } else if (curProfile.topology === 'plaintext-exposed') {
+        // Open unshielded wire
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)'
+        ctx.lineWidth = 2.5
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xServer, wireY)
+        ctx.stroke()
+
+        ctx.strokeStyle =
+          curParams.firewall === 'closed'
+            ? 'rgba(251, 97, 122, 0.45)'
+            : curParams.firewall === 'filtered'
+              ? 'rgba(251, 191, 36, 0.42)'
+              : 'rgba(251, 97, 122, 0.48)'
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(activeEndX, wireY)
+        ctx.stroke()
+
+        // Eavesdropper probe above network node
+        ctx.save()
+        ctx.strokeStyle = 'rgba(251, 97, 122, 0.72)'
+        ctx.lineWidth = 1.6
+        ctx.setLineDash([3, 3])
+        ctx.beginPath()
+        ctx.moveTo(xNetwork, wireY - 8)
+        ctx.lineTo(xNetwork, 50)
+        ctx.stroke()
+
+        const tapText = curProfile.tapLabel ?? 'ODPOSLECH: čitelné!'
+        ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        const tw = ctx.measureText(tapText).width + 14
+        const tx = Math.max(8, Math.min(width - tw - 8, xNetwork - tw / 2))
+        ctx.setLineDash([])
+        ctx.fillStyle = 'rgba(251, 97, 122, 0.16)'
+        ctx.strokeStyle = 'rgba(251, 97, 122, 0.7)'
+        ctx.beginPath()
+        ctx.roundRect(tx, 34, tw, 18, 4)
+        ctx.fill()
+        ctx.stroke()
+        ctx.fillStyle = '#fda4af'
         ctx.textAlign = 'center'
         ctx.textBaseline = 'middle'
-        ctx.fillText(tag, px, py + 0.5)
+        ctx.fillText(tapText, tx + tw / 2, 43.5)
+        ctx.restore()
+      } else if (curProfile.topology === 'starttls-upgrade') {
+        // Left half: open plaintext negotiation (amber)
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)'
+        ctx.lineWidth = 2.4
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xNetwork, wireY)
+        ctx.stroke()
+
+        ctx.fillStyle = '#fbbf24'
+        ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'alphabetic'
+        ctx.fillText('1. PLAIN', (xClient + xNetwork) * 0.5, wireY - 26)
+
+        // Right half: upgraded TLS sleeve (emerald)
+        const tlsStart = xNetwork + 4
+        const tlsEnd = Math.max(tlsStart + 18, activeEndX - 8)
+        ctx.save()
+        ctx.fillStyle = 'rgba(52, 211, 153, 0.10)'
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.52)'
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.roundRect(tlsStart, wireY - 24, tlsEnd - tlsStart, 48, 10)
+        ctx.fill()
+        ctx.stroke()
+
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.45)'
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.moveTo(xNetwork, wireY)
+        ctx.lineTo(activeEndX, wireY)
+        ctx.stroke()
+
+        // TLS upgrade collar pill at xNetwork
+        ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        const upText = '2. TLS ↑'
+        const uw = ctx.measureText(upText).width + 12
+        const ux = xNetwork - uw / 2
+        ctx.fillStyle = '#0d121b'
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.7)'
+        ctx.beginPath()
+        ctx.roundRect(ux, wireY - 40, uw, 18, 4)
+        ctx.fill()
+        ctx.stroke()
+        ctx.fillStyle = '#34d399'
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(upText, xNetwork, wireY - 30.5)
+        ctx.restore()
+      } else if (curProfile.topology === 'udp-datagram') {
+        // Subtle baseline
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)'
+        ctx.lineWidth = 1.4
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xServer, wireY)
+        ctx.stroke()
+
+        // Outbound upper Bezier arc
+        ctx.save()
+        ctx.strokeStyle =
+          curParams.firewall === 'closed'
+            ? 'rgba(251, 97, 122, 0.45)'
+            : curParams.firewall === 'filtered'
+              ? 'rgba(251, 191, 36, 0.45)'
+              : `${curAccent}88`
+        ctx.lineWidth = 2.2
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.quadraticCurveTo((xClient + activeEndX) * 0.5, wireY - 54, activeEndX, wireY)
+        ctx.stroke()
+
+        // Return lower dashed Bezier arc
+        if (curParams.firewall !== 'filtered') {
+          ctx.strokeStyle =
+            curParams.firewall === 'closed'
+              ? 'rgba(251, 97, 122, 0.42)'
+              : 'rgba(52, 211, 153, 0.48)'
+          ctx.lineWidth = 1.8
+          ctx.setLineDash([5, 4])
+          ctx.beginPath()
+          ctx.moveTo(xServer, wireY)
+          ctx.quadraticCurveTo((xClient + xServer) * 0.5, wireY + 50, xClient, wireY)
+          ctx.stroke()
+        }
+
+        // Optional LAN broadcast ripples (DHCP)
+        if (curProfile.broadcastRipple && curParams.firewall === 'open') {
+          const pulsePhase = ((now / 1000) * 0.65 * curSpeed) % 1
+          for (const offset of [0, 0.5]) {
+            const p = (pulsePhase + offset) % 1
+            const radius = 12 + p * 24
+            ctx.strokeStyle = `rgba(96, 165, 250, ${(1 - p) * 0.48})`
+            ctx.lineWidth = 1.4
+            ctx.setLineDash([3, 3])
+            ctx.beginPath()
+            ctx.arc(xNetwork, wireY, radius, 0, Math.PI * 2)
+            ctx.stroke()
+          }
+        }
+        ctx.restore()
+      } else {
+        // internal-lan: shaded private LAN / loopback / VPN zone
+        const zoneLeft = Math.max(xClient + 24, xNetwork - 22)
+        const zoneRight = Math.min(width - 8, xServer + (isNarrow ? 34 : 44))
+        ctx.save()
+        ctx.fillStyle = `${curAccent}0f`
+        ctx.strokeStyle = `${curAccent}48`
+        ctx.lineWidth = 1.4
+        ctx.setLineDash([5, 4])
+        ctx.beginPath()
+        ctx.roundRect(zoneLeft, wireY - 32, zoneRight - zoneLeft, 64, 10)
+        ctx.fill()
+        ctx.stroke()
+        ctx.setLineDash([])
+
+        if (curProfile.zoneLabel) {
+          ctx.font = '700 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+          ctx.fillStyle = curAccent
+          ctx.textAlign = 'right'
+          ctx.textBaseline = 'alphabetic'
+          ctx.fillText(curProfile.zoneLabel, zoneRight - 8, wireY - 37)
+        }
+        ctx.restore()
+
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.24)'
+        ctx.lineWidth = 2.4
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(xServer, wireY)
+        ctx.stroke()
+
+        ctx.strokeStyle =
+          curParams.firewall === 'closed'
+            ? 'rgba(251, 97, 122, 0.4)'
+            : curParams.firewall === 'filtered'
+              ? 'rgba(251, 191, 36, 0.4)'
+              : `${curAccent}77`
+        ctx.beginPath()
+        ctx.moveTo(xClient, wireY)
+        ctx.lineTo(activeEndX, wireY)
+        ctx.stroke()
+      }
+
+      // 3. Firewall barrier visual (when filtered)
+      if (curParams.firewall === 'filtered') {
+        ctx.save()
+        ctx.strokeStyle = `rgba(251, 191, 36, ${0.55 + shieldPulseRef.current * 0.45})`
+        ctx.lineWidth = 2.2
+        ctx.setLineDash([4, 3])
+        ctx.beginPath()
+        ctx.moveTo(xFirewall + 16, wireY - 28)
+        ctx.lineTo(xFirewall + 16, (isDual ? dataRailY : wireY) + 28)
+        ctx.stroke()
         ctx.restore()
       }
 
-      // Draw 4 architectural pipeline nodes
+      // 4. Draw 4 architectural pipeline nodes + bottom labels safely below rails/arcs
       const nodes = [
-        { x: xClient, label: 'Klient', sub: 'Zdroj', color: '#cbd5e1' },
+        {
+          x: xClient,
+          label: curProfile.clientLabel,
+          sub: curProfile.clientSub,
+          color: '#cbd5e1',
+        },
         {
           x: xNetwork,
-          label: 'Síť',
-          sub: `${curParams.latencyMs} ms · ${curParams.packetLossPct}% ztr.`,
+          label: curProfile.networkLabel,
+          sub:
+            curProfile.networkSubOverride ??
+            `${curParams.latencyMs} ms · ${curParams.packetLossPct}%`,
           color: curParams.packetLossPct > 0 ? '#fbbf24' : '#60a5fa',
         },
         {
           x: xFirewall,
-          label: 'Firewall',
+          label: curProfile.firewallLabel,
           sub:
             curParams.firewall === 'open'
               ? 'ALLOW'
@@ -382,35 +723,151 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
         },
         {
           x: xServer,
-          label: `Server :${curPort.port}`,
-          sub: curPort.name,
+          label: curProfile.serverLabel,
+          sub: curProfile.serverSub,
           color: curParams.firewall === 'closed' ? '#fb617a' : curAccent,
         },
       ]
+
+      const slotMaxWidth = Math.max(58, span * 0.30)
 
       for (const node of nodes) {
         ctx.fillStyle = '#161c2a'
         ctx.strokeStyle = node.color
         ctx.lineWidth = 1.75
         ctx.beginPath()
-        ctx.arc(node.x, wireY, 9.5, 0, Math.PI * 2)
+        ctx.arc(node.x, wireY, 8.5, 0, Math.PI * 2)
         ctx.fill()
         ctx.stroke()
 
         ctx.fillStyle = node.color
         ctx.beginPath()
-        ctx.arc(node.x, wireY, 3.6, 0, Math.PI * 2)
+        ctx.arc(node.x, wireY, 3.2, 0, Math.PI * 2)
         ctx.fill()
 
         ctx.fillStyle = '#f1f5f9'
-        ctx.font = '600 12px "IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
+        ctx.font = isNarrow
+          ? '600 10.5px "IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
+          : '600 12px "IBM Plex Sans", "Segoe UI", system-ui, sans-serif'
         ctx.textAlign = 'center'
         ctx.textBaseline = 'alphabetic'
-        ctx.fillText(node.label, node.x, wireY + 46)
+        const lblHalf = Math.min(slotMaxWidth, ctx.measureText(node.label).width) * 0.5
+        const lblX = Math.max(lblHalf + 6, Math.min(width - lblHalf - 6, node.x))
+        ctx.fillText(node.label, lblX, 168, slotMaxWidth)
 
         ctx.fillStyle = '#94a3b8'
-        ctx.font = '500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
-        ctx.fillText(node.sub, node.x, wireY + 62)
+        ctx.font = isNarrow
+          ? '500 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+          : '500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        const subHalf = Math.min(slotMaxWidth, ctx.measureText(node.sub).width) * 0.5
+        const subX = Math.max(subHalf + 6, Math.min(width - subHalf - 6, node.x))
+        ctx.fillText(node.sub, subX, 185, slotMaxWidth)
+      }
+
+      // 5. Draw packet pills above rails and clear of node circles
+      const renderParticles: PacketParticle[] =
+        particlesRef.current.length > 0
+          ? particlesRef.current
+          : [
+              {
+                id: 0,
+                progress:
+                  curParams.firewall === 'filtered'
+                    ? firewallNorm - 0.06
+                    : (clientNorm + serverNorm) * 0.5,
+                direction: 1,
+                kind: 'data',
+                lane: 0,
+                label: curProfile.outboundTags[0] ?? 'DATA',
+                willDrop: false,
+                droppedAt: null,
+                dropFade: 1,
+              },
+            ]
+
+      for (const pkt of renderParticles) {
+        let px: number
+        let py: number
+
+        if (curProfile.topology === 'udp-datagram') {
+          const rawT =
+            span > 0
+              ? Math.max(0.06, Math.min(0.94, (pkt.progress * width - xClient) / span))
+              : 0.5
+          const ctrlY = pkt.direction === 1 ? wireY - 54 : wireY + 50
+          const pt = quadraticPoint(rawT, xClient, wireY, (xClient + xServer) * 0.5, ctrlY, xServer, wireY)
+          px = pt.x
+          py =
+            pkt.droppedAt !== null
+              ? pt.y + (1 - pkt.dropFade) * 20
+              : pt.y
+        } else {
+          const laneBaseY = isDual && pkt.lane === 1 ? dataRailY : wireY
+          px = Math.max(xClient + 24, Math.min(xServer - 24, pkt.progress * width))
+          py =
+            pkt.droppedAt !== null
+              ? laneBaseY + 14 + (1 - pkt.dropFade) * 18
+              : pkt.direction === -1
+                ? laneBaseY + 15
+                : laneBaseY - 15
+        }
+
+        const alpha = pkt.droppedAt !== null ? Math.max(0, pkt.dropFade) : 1
+
+        let color = curAccent
+        let tag = pkt.label
+
+        if (curProfile.topology === 'starttls-upgrade' && pkt.kind === 'data') {
+          if (pkt.progress < networkNorm) {
+            color = '#fbbf24'
+          } else {
+            color = '#34d399'
+            if (!tag.startsWith('TLS')) {
+              tag = `TLS ${tag}`
+            }
+          }
+        } else if (curProfile.topology === 'plaintext-exposed' && pkt.kind === 'data') {
+          color = '#fb617a'
+        }
+
+        if (pkt.kind === 'ack') {
+          color = '#34d399'
+          tag = 'ACK'
+        } else if (pkt.kind === 'reply') {
+          color = curProfile.topology === 'plaintext-exposed' ? '#fb923c' : '#34d399'
+        } else if (pkt.kind === 'rst') {
+          color = '#fb617a'
+        } else if (pkt.kind === 'retx') {
+          color = '#fbbf24'
+          tag = 'RETX'
+        }
+
+        if (pkt.droppedAt !== null) {
+          color = curParams.firewall === 'filtered' ? '#fbbf24' : '#fb617a'
+          tag = curParams.firewall === 'filtered' ? 'DROP' : 'LOSS'
+        }
+
+        ctx.save()
+        ctx.globalAlpha = alpha
+        ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace'
+        const measured = ctx.measureText(tag).width
+        const baseW = Math.max(36, measured + 12)
+        const boxW = pkt.wide ? Math.max(58, baseW + 14) : baseW
+        const boxH = 17
+
+        ctx.fillStyle = '#0d121b'
+        ctx.strokeStyle = color
+        ctx.lineWidth = 1.6
+        ctx.beginPath()
+        ctx.roundRect(px - boxW / 2, py - boxH / 2, boxW, boxH, 4)
+        ctx.fill()
+        ctx.stroke()
+
+        ctx.fillStyle = color
+        ctx.textAlign = 'center'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(tag, px, py + 0.5)
+        ctx.restore()
       }
 
       rafId = requestAnimationFrame(drawFrame)
@@ -461,6 +918,20 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
             </span>
           </div>
           <div className="sim-stage-actions">
+            <div className="sim-speed-group" role="group" aria-label="Rychlost animace">
+              {SPEED_OPTIONS.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-label={opt.ariaLabel}
+                  aria-pressed={simSpeed === opt.value}
+                  className={`sim-speed-btn tabular-nums${simSpeed === opt.value ? ' is-active' : ''}`}
+                  onClick={() => setSimSpeed(opt.value)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
             <button
               type="button"
               className="btn-compact"
@@ -481,7 +952,7 @@ export function ThroughputSimulator({ port }: ThroughputSimulatorProps) {
             <canvas
               ref={canvasRef}
               className="sim-canvas"
-              aria-label={`Animace průtoku paketů na port ${port.port} (${port.name}), stav firewallu: ${metrics.statusLabel}`}
+              aria-label={`Animace průtoku paketů (${profile.modeBadge}) na port ${port.port} (${port.name}), stav firewallu: ${metrics.statusLabel}`}
             />
           </div>
           <div className="sim-door-status-box">
